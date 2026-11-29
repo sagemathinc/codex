@@ -1,0 +1,30 @@
+Modifications by SageMath, Inc. to openai/codex rust-v0.172.0
+(commit 3d86e43b075adeba2193ec5c22ac92f55afd82e6), licensed under the
+Apache License, Version 2.0 (see LICENSE and NOTICE).
+
+Modified upstream files:
+
+- codex-rs/http-client/src/client_builder.rs
+  Modified by SageMath, Inc.: adds an optional Linux TCP_USER_TIMEOUT
+  setting to the HTTP client builder.
+
+- codex-rs/login/src/auth/default_client.rs
+  Modified by SageMath, Inc.: applies a TCP user timeout to the default
+  client (five minutes; overridable with CODEX_TCP_USER_TIMEOUT_MS).
+
+- codex-rs/Cargo.lock
+  Modified by SageMath, Inc.: records the workspace crates' release
+  version (0.172.0) in place of 0.0.0.
+
+- .github/scripts/install-musl-build-tools.sh
+  Modified by SageMath, Inc.: builds only the static libcap archive, with
+  the native compiler for its header generator, so ARM64 cross-builds work.
+
+Added files:
+
+- .github/scripts/build-cocalc-linux.sh
+  Added by SageMath, Inc.: builds the portable musl binaries (codex,
+  codex-code-mode-host and bwrap) for x86_64 and aarch64 Linux.
+
+- MODIFICATIONS
+  This file.
