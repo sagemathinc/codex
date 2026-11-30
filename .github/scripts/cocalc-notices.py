@@ -1,45 +1,87 @@
 #!/usr/bin/env python3
-"""Write the notice set that ships next to the CoCalc Codex binaries.
+"""Write the notice set that ships next to the CoCalc Codex binaries. Fails closed.
 
-usage: cocalc-notices.py METADATA.json TARGET SRC OUT_DIR SOURCE_COMMIT UPSTREAM_COMMIT
+usage: cocalc-notices.py METADATA.json TARGET SRC OUT_DIR SOURCE_COMMIT UPSTREAM_COMMIT [--native SPEC]...
 
-METADATA.json is `cargo metadata --locked --format-version 1 --filter-platform TARGET` for codex-rs.
+METADATA.json: `cargo metadata --locked --format-version 1 --filter-platform TARGET` for SRC/codex-rs, taken
+after the build, so every crate's source directory (its manifest_path) is present.
+--native NAME|VERSION|LICENSE|FILE[,FILE...]: a component linked into the binaries that is not a Rust crate
+(e.g. musl, OpenSSL, libcap, bubblewrap); every FILE must exist and be non-empty.
+
 Writes into OUT_DIR:
   LICENSE              upstream Apache-2.0 text (SRC/LICENSE)
   NOTICE               upstream NOTICE, unchanged (SRC/NOTICE)
-  LICENSE-bubblewrap   LGPL-2.0 text of the vendored bubblewrap (the bwrap binary)
-  MODIFICATIONS        the CoCalc commits over upstream, the changed files and the diff sha256
+  LICENSE-bubblewrap   the vendored bubblewrap's license (the bwrap binary)
+  MODIFICATIONS        the changes from upstream: commits, changed files, the diff's sha256
   SOURCE               where the exact corresponding source is
-  THIRD-PARTY-NOTICES  every crate linked into codex, codex-code-mode-host or bwrap for TARGET
-                       (normal dependencies only; build-only crates do not ship), with its license
-                       and source, plus the non-Rust components linked statically
+  THIRD-PARTY-NOTICES  for every crate linked into codex, codex-code-mode-host or bwrap for TARGET (normal
+                       dependencies only; build-only crates are not linked) and every --native component: name,
+                       version, source, license expression, the license used when the expression offers a
+                       choice, and the FULL text of every license, copying, copyright and NOTICE file the crate
+                       ships, verbatim.
+Exits 1, writing nothing, if any third-party crate or native component has no readable license file, or a crate
+has neither a license expression nor a license file.
 """
+import hashlib
 import json
 import os
-import shutil
+import re
 import subprocess
 import sys
 
 ROOTS = ("codex-cli", "codex-code-mode-host", "codex-bwrap")
-STATIC_COMPONENTS = (
-    ("musl libc", "MIT", "https://musl.libc.org/"),
-    ("OpenSSL (musl build via upstream install-musl-build-tools.sh)", "Apache-2.0", "https://www.openssl.org/"),
-    ("libcap (built by install-musl-build-tools.sh, sha256-pinned tarball)", "BSD-3-Clause OR GPL-2.0-only", "https://sites.google.com/site/fullycapable/"),
-    ("V8 (rusty_v8 prebuilt archive resolved by scripts/codex_package/v8.py)", "BSD-3-Clause", "https://v8.dev/"),
-    ("bubblewrap (codex-rs/vendor/bubblewrap, the bwrap binary)", "LGPL-2.0-or-later", "https://github.com/containers/bubblewrap"),
-)
+LICENSE_FILE = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense|authors)([-._].*)?$", re.I)
+# when a crate offers a choice ("A OR B"), the license used is the first of these that is offered
+PREFERENCE = ("MIT", "Apache-2.0", "BSD-3-Clause", "BSD-2-Clause", "ISC", "Zlib", "Unicode-3.0", "Unicode-DFS-2016",
+              "BSL-1.0", "MPL-2.0", "CC0-1.0", "Unlicense")
 
 
 def git(src, *args):
-    return subprocess.run(["git", "-C", src, *args], check=True, capture_output=True, text=True).stdout
+    return subprocess.run(["git", "-C", src, *args], check=True, capture_output=True).stdout
+
+
+def read_text(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    if not data.strip():
+        raise ValueError(f"empty file {path}")
+    return data.decode("utf-8", errors="replace")
+
+
+def license_files(directory, declared):
+    files = []
+    for name in sorted(os.listdir(directory)):
+        p = os.path.join(directory, name)
+        if os.path.isfile(p) and LICENSE_FILE.match(name):
+            files.append(p)
+    if declared:
+        p = os.path.normpath(os.path.join(directory, declared))
+        if os.path.isfile(p) and p not in files:
+            files.append(p)
+    return files
+
+
+def election(expression):
+    if not expression:
+        return None
+    expr = expression.replace("/", " OR ")
+    if " AND " in expr or " WITH " in expr or "(" in expr:
+        return f"all of: {expression}"
+    choices = [c.strip() for c in expr.split(" OR ")]
+    if len(choices) == 1:
+        return choices[0]
+    for want in PREFERENCE:
+        if want in choices:
+            return want
+    return choices[0]
 
 
 def shipped_packages(meta):
     by_id = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
     todo = [p["id"] for p in meta["packages"] if p["name"] in ROOTS and p["source"] is None]
-    if len(todo) != len(ROOTS):
-        sys.exit(f"root crates not all found: {sorted(by_id[i]['name'] for i in todo)}")
+    if sorted(by_id[i]["name"] for i in todo) != sorted(ROOTS):
+        raise SystemExit(f"NOTICES FAIL: root crates not all found: {sorted(by_id[i]['name'] for i in todo)}")
     seen = set()
     while todo:
         pid = todo.pop()
@@ -52,48 +94,88 @@ def shipped_packages(meta):
     return sorted((by_id[i] for i in seen), key=lambda p: (p["name"], p["version"]))
 
 
-def main():
-    if len(sys.argv) != 7:
-        sys.exit(__doc__)
-    meta_path, target, src, out, source_commit, upstream_commit = sys.argv[1:]
-    meta = json.load(open(meta_path, encoding="utf-8"))
-    os.makedirs(out, exist_ok=True)
-    shutil.copyfile(os.path.join(src, "LICENSE"), os.path.join(out, "LICENSE"))
-    shutil.copyfile(os.path.join(src, "NOTICE"), os.path.join(out, "NOTICE"))
-    shutil.copyfile(os.path.join(src, "codex-rs/vendor/bubblewrap/COPYING"), os.path.join(out, "LICENSE-bubblewrap"))
+def parse_native(spec):
+    parts = spec.split("|")
+    if len(parts) != 4:
+        raise SystemExit(f"NOTICES FAIL: --native needs NAME|VERSION|LICENSE|FILE[,FILE]: {spec}")
+    name, version, lic, files = parts
+    return name, version, lic, files.split(",")
 
-    diff_sha = subprocess.run(
-        f"git -C '{src}' diff {upstream_commit} {source_commit} | sha256sum",
-        shell=True, check=True, capture_output=True, text=True).stdout.split()[0]
+
+def main():
+    args = sys.argv[1:]
+    natives = []
+    while "--native" in args:
+        i = args.index("--native")
+        natives.append(parse_native(args[i + 1]))
+        del args[i:i + 2]
+    if len(args) != 6:
+        sys.exit(__doc__)
+    meta_path, target, src, out, source_commit, upstream_commit = args
+    with open(meta_path, encoding="utf-8") as f:
+        meta = json.load(f)
+
+    problems, sections = [], []
+    packages = shipped_packages(meta)
+    third = [p for p in packages if p["source"] is not None]
+    for p in third:
+        directory = os.path.dirname(p["manifest_path"])
+        files = license_files(directory, p.get("license_file"))
+        if not files:
+            problems.append(f"{p['name']} {p['version']}: no license file in {directory}")
+            continue
+        if not p.get("license") and not p.get("license_file"):
+            problems.append(f"{p['name']} {p['version']}: no license expression or license file declared")
+        texts = []
+        for path in files:
+            try:
+                texts.append((os.path.basename(path), read_text(path)))
+            except (OSError, ValueError) as e:
+                problems.append(f"{p['name']} {p['version']}: {e}")
+        sections.append((f"{p['name']} {p['version']}", p.get("repository") or p["source"], p.get("license") or "see the files below",
+                         election(p.get("license")) or "see the files below", texts))
+    for name, version, lic, files in natives:
+        texts = []
+        for path in files:
+            try:
+                texts.append((os.path.basename(path), read_text(path)))
+            except (OSError, ValueError) as e:
+                problems.append(f"{name} {version}: {e}")
+        sections.append((f"{name} {version}", "linked into the binaries (not a Rust crate)", lic, election(lic), texts))
+    if problems:
+        for line in problems:
+            print(f"NOTICES FAIL: {line}")
+        sys.exit(1)
+
+    os.makedirs(out, exist_ok=True)
+    for src_name, out_name in (("LICENSE", "LICENSE"), ("NOTICE", "NOTICE"), ("codex-rs/vendor/bubblewrap/COPYING", "LICENSE-bubblewrap")):
+        with open(os.path.join(out, out_name), "w", encoding="utf-8") as f:
+            f.write(read_text(os.path.join(src, src_name)))
+
+    diff = git(src, "diff", upstream_commit, source_commit)
     with open(os.path.join(out, "MODIFICATIONS"), "w", encoding="utf-8") as f:
-        f.write("This is a modified version of OpenAI Codex (Apache-2.0), changed by Sagemath, Inc. (CoCalc).\n")
+        f.write("These binaries are a modified version of OpenAI Codex (Apache-2.0), changed by Sagemath, Inc.\n")
         f.write(f"Upstream: https://github.com/openai/codex commit {upstream_commit} (tag rust-v0.159.2).\n")
         f.write(f"Modified source: https://github.com/sagemathinc/codex commit {source_commit}.\n")
-        f.write(f"Diff from upstream (git diff {upstream_commit[:12]} {source_commit[:12]}): sha256 {diff_sha}\n\nCommits:\n")
-        f.write(git(src, "log", "--format=  %H %s", f"{upstream_commit}..{source_commit}"))
+        f.write(f"The complete change is `git diff {upstream_commit} {source_commit}` (sha256 {hashlib.sha256(diff).hexdigest()}).\n\n")
+        f.write("Commits:\n")
+        f.write(git(src, "log", "--format=  %H %s", f"{upstream_commit}..{source_commit}").decode())
         f.write("\nChanged files:\n")
-        f.write("".join(f"  {p}\n" for p in git(src, "diff", "--name-only", upstream_commit, source_commit).split()))
+        f.write("".join(f"  {p}\n" for p in git(src, "diff", "--name-only", upstream_commit, source_commit).decode().split()))
     with open(os.path.join(out, "SOURCE"), "w", encoding="utf-8") as f:
-        f.write(f"The complete corresponding source of these binaries, including the LGPL bubblewrap in\n"
-                f"codex-rs/vendor/bubblewrap, is https://github.com/sagemathinc/codex at commit {source_commit}.\n"
-                f"Build recipe: .github/scripts/build-cocalc-linux.sh at that commit, target {target}.\n")
-
-    packages = shipped_packages(meta)
-    missing = [p for p in packages if not p.get("license") and not p.get("license_file")]
+        f.write("The complete corresponding source of these binaries is https://github.com/sagemathinc/codex at commit\n"
+                f"{source_commit}, including the bubblewrap source in codex-rs/vendor/bubblewrap (the bwrap binary).\n"
+                f"The binaries for {target} were built with .github/scripts/build-cocalc-linux.sh at that commit.\n")
     with open(os.path.join(out, "THIRD-PARTY-NOTICES"), "w", encoding="utf-8") as f:
-        f.write(f"Third-party components in the CoCalc Codex binaries for {target} (source {source_commit}).\n")
-        f.write("Each component's full license text is in its source package at the listed location.\n\n")
-        f.write("Statically linked non-Rust components:\n")
-        for name, lic, url in STATIC_COMPONENTS:
-            f.write(f"  {name}\n    license: {lic}\n    source: {url}\n")
-        f.write(f"\nRust crates ({len(packages)}):\n")
-        for p in packages:
-            lic = p.get("license") or f"see {p.get('license_file')}"
-            where = p.get("repository") or (p["source"] or "this repository")
-            f.write(f"  {p['name']} {p['version']}\n    license: {lic}\n    source: {where}\n")
-    print(f"notices: {len(packages)} crates, {len(missing)} without a license field")
-    for p in missing:
-        print(f"  NO LICENSE FIELD: {p['name']} {p['version']}")
+        f.write(f"Third-party components in the CoCalc Codex binaries for {target} (source commit {source_commit}).\n")
+        f.write(f"Rust crates: the {len(third)} third-party crates linked into codex, codex-code-mode-host and bwrap,\n")
+        f.write("from `cargo metadata --locked` at that commit; the texts are the license files each crate ships.\n")
+        f.write("Where a crate offers a choice of licenses, \"used\" names the license under which it is distributed here.\n")
+        for title, where, lic, used, texts in sections:
+            f.write("\n" + "=" * 78 + f"\n{title}\nsource: {where}\nlicense: {lic}\nused: {used}\n")
+            for name, text in texts:
+                f.write(f"\n----- {name} -----\n{text.rstrip()}\n")
+    print(f"notices: {len(third)} third-party crates, {len(natives)} native components, all with license texts")
 
 
 if __name__ == "__main__":
