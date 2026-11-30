@@ -1,0 +1,120 @@
+# CoCalc: build the patched Codex 0.159.2 Linux musl binaries with recorded provenance.
+# Dispatch only. No secrets, no pull_request_target, read-only token, nothing published: the result is a
+# 7-day artifact (binaries, .xz, SHA256SUMS, notices, BUILD-INFO) plus the same sha256s in the log.
+# One dispatch = one provenance chain:
+#   x64-original : x64 native from 6e7e45e3 with that commit's own recipe; must reproduce cocalc-ai's
+#                  current x64 pins (the check of the bytes shipping now).
+#   x64-repro    : x64 from e74943b0, paths remapped + SOURCE_DATE_EPOCH (two-builder comparison).
+#   arm64-repro  : arm64 NATIVE from e74943b0, repro mode. A new chain: the shipping arm64 bytes were
+#                  CROSS-built, so this cannot attest them (that check runs as a cross build elsewhere).
+name: CoCalc build Codex 0.159.2 (Linux musl)
+
+on:
+  workflow_dispatch:
+    inputs:
+      chain:
+        description: "provenance chain"
+        required: true
+        type: choice
+        options: [x64-original, x64-repro, arm64-repro]
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: "0.14.0"
+  RUST_TOOLCHAIN: "1.95.0"
+  # the Rust release signing key (https://static.rust-lang.org/rust-key.gpg.ascii)
+  RUST_KEY_FINGERPRINT: "108F66205EAEB0AAA8DD5E1C85AB96E6FA1BE5FE"
+  # the consumer pins and the published release manifest they must equal
+  COCALC_AI_COMMIT: "5ba1c80a118596edf938bfb060ea6edb8d93e732"
+  RELEASE_MANIFEST_URL: "https://github.com/sagemathinc/codex/releases/download/v0.159.2-cocalc-musl-1/codex-v0.159.2-manifest.json"
+  RELEASE_MANIFEST_SHA256: "43201382edebf1dad72e81ba6377ba6a17adabfcb94971d8db678b40e35e60d4"
+
+jobs:
+  build:
+    runs-on: ${{ inputs.chain == 'arm64-repro' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 240
+    steps:
+      - name: Select the chain
+        id: chain
+        run: |
+          case "${{ inputs.chain }}" in
+            x64-original) echo "target=x86_64-unknown-linux-musl" >> "$GITHUB_OUTPUT"; echo "mode=original" >> "$GITHUB_OUTPUT"
+                          echo "commit=6e7e45e38f89cb2bd5cb4c98aa81afc94ce75dc4" >> "$GITHUB_OUTPUT"; echo "zig_arch=x86_64" >> "$GITHUB_OUTPUT"
+                          echo "zig_sha256=473ec26806133cf4d1918caf1a410f8403a13d979726a9045b421b685031a982" >> "$GITHUB_OUTPUT" ;;
+            x64-repro)    echo "target=x86_64-unknown-linux-musl" >> "$GITHUB_OUTPUT"; echo "mode=repro" >> "$GITHUB_OUTPUT"
+                          echo "commit=e74943b046a77b03ddc855c771ef9a8c6cb209c0" >> "$GITHUB_OUTPUT"; echo "zig_arch=x86_64" >> "$GITHUB_OUTPUT"
+                          echo "zig_sha256=473ec26806133cf4d1918caf1a410f8403a13d979726a9045b421b685031a982" >> "$GITHUB_OUTPUT" ;;
+            arm64-repro)  echo "target=aarch64-unknown-linux-musl" >> "$GITHUB_OUTPUT"; echo "mode=repro" >> "$GITHUB_OUTPUT"
+                          echo "commit=e74943b046a77b03ddc855c771ef9a8c6cb209c0" >> "$GITHUB_OUTPUT"; echo "zig_arch=aarch64" >> "$GITHUB_OUTPUT"
+                          echo "zig_sha256=ab64e3ea277f6fc5f3d723dcd95d9ce1ab282c8ed0f431b4de880d30df891e4f" >> "$GITHUB_OUTPUT" ;;
+            *) echo "unknown chain" >&2; exit 1 ;;
+          esac
+          echo "workflow commit: $GITHUB_SHA"
+          echo "workflow file sha256: $(curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/workflows/cocalc-build-linux.yml" | sha256sum | cut -d' ' -f1)"
+
+      - name: Check out the CoCalc scripts (this workflow's commit)
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          path: ci
+          persist-credentials: false
+
+      - name: Check out the build source commit
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ steps.chain.outputs.commit }}
+          path: src
+          fetch-depth: 10
+          persist-credentials: false
+
+      - name: Install Zig (sha256-pinned official tarball)
+        run: |
+          name="zig-linux-${{ steps.chain.outputs.zig_arch }}-${ZIG_VERSION}"
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${name}.tar.xz" -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "${{ steps.chain.outputs.zig_sha256 }}  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xJf "$RUNNER_TEMP/zig.tar.xz"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+
+      - name: Install Rust (signature-checked channel manifest)
+        run: |
+          base="https://static.rust-lang.org/dist/channel-rust-${RUST_TOOLCHAIN}.toml"
+          curl -fsSL "$base" -o "$RUNNER_TEMP/channel.toml"
+          curl -fsSL "$base.asc" -o "$RUNNER_TEMP/channel.toml.asc"
+          curl -fsSL https://static.rust-lang.org/rust-key.gpg.ascii -o "$RUNNER_TEMP/rust-key.asc"
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"; mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --import "$RUNNER_TEMP/rust-key.asc"
+          gpg --batch --with-colons --fingerprint | grep -q "^fpr:::::::::${RUST_KEY_FINGERPRINT}:" || { echo "Rust key fingerprint mismatch" >&2; exit 1; }
+          gpg --batch --status-fd 1 --verify "$RUNNER_TEMP/channel.toml.asc" "$RUNNER_TEMP/channel.toml" | grep -q "VALIDSIG ${RUST_KEY_FINGERPRINT}"
+          echo "channel manifest sha256 (signature verified): $(sha256sum "$RUNNER_TEMP/channel.toml" | cut -d' ' -f1)"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "${{ steps.chain.outputs.target }}"
+          rustup default "$RUST_TOOLCHAIN"
+          # rustup checked every component's sha256 against ITS copy of the manifest: it must be the verified one
+          used="$(ls "$(rustup toolchain list -v | awk -v t="$RUST_TOOLCHAIN" '$1 ~ "^"t {print $NF}')"/lib/rustlib/multirust-channel-manifest.toml)"
+          cmp "$used" "$RUNNER_TEMP/channel.toml"
+          echo "rustup used the signature-verified manifest"
+
+      - name: Build
+        run: |
+          bash ci/.github/scripts/cocalc-build.sh "${{ steps.chain.outputs.target }}" "${{ steps.chain.outputs.mode }}" \
+            src "$RUNNER_TEMP/out" "${{ steps.chain.outputs.commit }}"
+
+      - name: Compare with the consumer pins
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/sagemathinc/cocalc-ai/${COCALC_AI_COMMIT}/src/packages/backend/sandbox/install.ts" -o "$RUNNER_TEMP/install.ts"
+          echo "install.ts sha256 (cocalc-ai ${COCALC_AI_COMMIT}): $(sha256sum "$RUNNER_TEMP/install.ts" | cut -d' ' -f1)"
+          curl -fsSL "$RELEASE_MANIFEST_URL" -o "$RUNNER_TEMP/manifest.json"
+          echo "${RELEASE_MANIFEST_SHA256}  $RUNNER_TEMP/manifest.json" | sha256sum -c -
+          python3 ci/.github/scripts/cocalc-check-pins.py "$RUNNER_TEMP/manifest.json" "$RUNNER_TEMP/install.ts" "$RUNNER_TEMP/out/SHA256SUMS" \
+            | tee "$RUNNER_TEMP/out/PINS-REPORT"
+
+      - name: Package
+        run: |
+          tar -C "$RUNNER_TEMP" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -czf "$RUNNER_TEMP/cocalc-codex-${{ inputs.chain }}.tar.gz" out
+          sha256sum "$RUNNER_TEMP/cocalc-codex-${{ inputs.chain }}.tar.gz"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cocalc-codex-${{ inputs.chain }}
+          path: ${{ runner.temp }}/cocalc-codex-${{ inputs.chain }}.tar.gz
+          retention-days: 7
