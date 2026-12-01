@@ -12,6 +12,12 @@ expect() {  # expect ok|fail LABEL -- command...
   if [ "$got" = "$want" ]; then pass=$((pass + 1)); echo "ok   $label"
   else fail=$((fail + 1)); echo "FAIL $label (expected $want, got $got)"; sed 's/^/     /' "$t/out.txt" | tail -n 5; fi
 }
+expect_msg() {  # expect_msg LABEL MESSAGE -- command...: must FAIL, and its output must contain MESSAGE
+  local label="$1" msg="$2"; shift 3
+  if "$@" >"$t/out.txt" 2>&1; then got=ok; else got=fail; fi
+  if [ "$got" = fail ] && grep -qF -- "$msg" "$t/out.txt"; then pass=$((pass + 1)); echo "ok   $label"
+  else fail=$((fail + 1)); echo "FAIL $label (expected a failure with: $msg; got $got)"; sed 's/^/     /' "$t/out.txt" | tail -n 5; fi
+}
 h() { printf '%064x' "$1"; }  # a fake sha256
 
 # ---------- cocalc-check-pins.py ----------
@@ -141,7 +147,10 @@ mkrepo() {  # $1 name, $2 mutation: good|badpath|lockdep
     good) lock 0.159.2 1.0.0 "$(h 1)" 0 > "$r/codex-rs/Cargo.lock" ;;
     badpath) lock 0.159.2 1.0.0 "$(h 1)" 0 > "$r/codex-rs/Cargo.lock"; echo y > "$r/README" ;;
     lockdep) lock 0.159.2 1.0.1 "$(h 1)" 0 > "$r/codex-rs/Cargo.lock" ;;
-    rename) lock 0.159.2 1.0.0 "$(h 1)" 0 > "$r/codex-rs/Cargo.lock"; git -C "$r" mv README codex-rs/http-client/src/default_client.rs ;;
+    # a non-allowlisted top-level file renamed onto an allowlisted path OUTSIDE codex-rs (absent upstream), so only
+    # the path allowlist can catch it, and only if renames are not collapsed into the new path
+    rename) lock 0.159.2 1.0.0 "$(h 1)" 0 > "$r/codex-rs/Cargo.lock"; mkdir -p "$r/.github/scripts"
+            git -C "$r" mv README .github/scripts/install-musl-build-tools.sh ;;
   esac
   g "$r" add -A; g "$r" commit -q -m cocalc
 }
@@ -153,7 +162,15 @@ expect ok   "provenance: good fixture"                          -- bash "$V" "$t
 expect fail "provenance: HEAD is not the expected commit"       -- bash "$V" "$t/good" "$upc"
 expect fail "provenance: a change outside the allowlist"        -- bash "$V" "$t/badpath" "$(git -C "$t/badpath" rev-parse HEAD)"
 expect fail "provenance: Cargo.lock changes a registry crate"   -- bash "$V" "$t/lockdep" "$(git -C "$t/lockdep" rev-parse HEAD)"
-expect fail "provenance: a non-allowlisted file renamed onto an allowlisted path" -- bash "$V" "$t/rename" "$(git -C "$t/rename" rev-parse HEAD)"
+[ ! -e "$up/.github/scripts/install-musl-build-tools.sh" ] && [ "$(git -C "$t/rename" rev-parse HEAD:codex-rs)" = "$SELFTEST_RUST_TREE" ] \
+  && { pass=$((pass + 1)); echo "ok   provenance: the rename fixture leaves codex-rs untouched and the target path is new"; } \
+  || { fail=$((fail + 1)); echo "FAIL provenance: the rename fixture is not isolated to the allowlist check"; }
+expect_msg "provenance: a non-allowlisted file renamed onto an allowlisted path" "outside the allowlist: README" \
+  -- bash "$V" "$t/rename" "$(git -C "$t/rename" rev-parse HEAD)"
+# negative control: the same case PASSES when --no-renames is removed (so the case tests exactly that option)
+sed 's/ --no-renames//g' "$V" > "$t/provenance-renames.sh"; cp "$here/cocalc-lock-diff.py" "$t/"
+grep -q -- '--no-renames' "$t/provenance-renames.sh" && { fail=$((fail + 1)); echo "FAIL control copy still has --no-renames"; }
+expect ok   "provenance (control): without --no-renames the rename slips through" -- bash "$t/provenance-renames.sh" "$t/rename" "$(git -C "$t/rename" rev-parse HEAD)"
 touch "$t/good/untracked-file"
 expect fail "provenance: an untracked file in the tree"         -- bash "$V" "$t/good" "$(git -C "$t/good" rev-parse HEAD)"
 rm -f "$t/good/untracked-file"
