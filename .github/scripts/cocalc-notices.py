@@ -152,16 +152,16 @@ def main():
         with open(os.path.join(out, out_name), "w", encoding="utf-8") as f:
             f.write(read_text(os.path.join(src, src_name)))
 
-    diff = git(src, "diff", upstream_commit, source_commit)
+    diff = git(src, "diff", "--no-renames", upstream_commit, source_commit)
     with open(os.path.join(out, "MODIFICATIONS"), "w", encoding="utf-8") as f:
         f.write("These binaries are a modified version of OpenAI Codex (Apache-2.0), changed by Sagemath, Inc.\n")
         f.write(f"Upstream: https://github.com/openai/codex commit {upstream_commit} (tag rust-v0.159.2).\n")
         f.write(f"Modified source: https://github.com/sagemathinc/codex commit {source_commit}.\n")
-        f.write(f"The complete change is `git diff {upstream_commit} {source_commit}` (sha256 {hashlib.sha256(diff).hexdigest()}).\n\n")
+        f.write(f"The complete change is `git diff --no-renames {upstream_commit} {source_commit}` (sha256 {hashlib.sha256(diff).hexdigest()}).\n\n")
         f.write("Commits:\n")
         f.write(git(src, "log", "--format=  %H %s", f"{upstream_commit}..{source_commit}").decode())
         f.write("\nChanged files:\n")
-        f.write("".join(f"  {p}\n" for p in git(src, "diff", "--name-only", upstream_commit, source_commit).decode().split()))
+        f.write("".join(f"  {p}\n" for p in git(src, "diff", "--no-renames", "--name-only", upstream_commit, source_commit).decode().split()))
     with open(os.path.join(out, "SOURCE"), "w", encoding="utf-8") as f:
         f.write("The complete corresponding source of these binaries is https://github.com/sagemathinc/codex at commit\n"
                 f"{source_commit}, including the bubblewrap source in codex-rs/vendor/bubblewrap (the bwrap binary).\n"

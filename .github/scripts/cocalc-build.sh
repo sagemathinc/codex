@@ -59,6 +59,28 @@ if [ "$mode" = repro ]; then
   echo "repro: RUSTFLAGS=$RUSTFLAGS SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
 fi
 
+echo "== rusty_v8 inputs, verified BEFORE the build"
+# upstream's resolver downloads the per-target checksum manifest, checks it against the in-tree trusted sha256
+# (third_party/v8/rusty_v8_<version>_release_manifests.sha256), then the archive and binding against it; the
+# build reuses the same cached files. Here the three files must also equal the digests the caller pinned.
+for v in COCALC_V8_MANIFEST_SHA256 COCALC_V8_ARCHIVE_SHA256 COCALC_V8_BINDING_SHA256; do
+  [[ "${!v:-}" =~ ^[0-9a-f]{64}$ ]] || { echo "$v must be the pinned 64-hex digest" >&2; exit 1; }
+done
+v8="$(cd "$src" && CODEX_REPO_ROOT="$src" python3 - "$target" <<'PY'
+import sys
+from scripts.codex_package.targets import TARGET_SPECS
+from scripts.codex_package.v8 import resolve_codex_v8_cargo_env
+env = resolve_codex_v8_cargo_env(TARGET_SPECS[sys.argv[1]])
+print(env["RUSTY_V8_ARCHIVE"]); print(env["RUSTY_V8_SRC_BINDING_PATH"])
+PY
+)"
+v8_archive="$(sed -n 1p <<<"$v8")"; v8_binding="$(sed -n 2p <<<"$v8")"
+v8_manifest="$(dirname "$v8_archive")/rusty_v8_ptrcomp_sandbox_release_${target}.sha256"
+python3 -I "$here/cocalc-verify-digests.py" rusty_v8 \
+  "$v8_manifest" "$COCALC_V8_MANIFEST_SHA256" "$v8_archive" "$COCALC_V8_ARCHIVE_SHA256" "$v8_binding" "$COCALC_V8_BINDING_SHA256"
+grep -qx "$COCALC_V8_MANIFEST_SHA256  rusty_v8_ptrcomp_sandbox_release_${target}.sha256" "$src/third_party/v8/rusty_v8_150_4_0_release_manifests.sha256" \
+  || { echo "the pinned rusty_v8 manifest digest is not the source tree's trusted one" >&2; exit 1; }
+
 echo "== build ($mode) $target from $expected_source"
 echo "command (cwd $src): bash .github/scripts/build-cocalc-linux.sh $target"
 (cd "$src" && bash .github/scripts/build-cocalc-linux.sh "$target")
@@ -72,18 +94,9 @@ echo "== secondary inputs"
 tools="${RUNNER_TEMP:-/tmp/cocalc-codex-0159}"
 find "$tools" -maxdepth 4 -type f \( -name '*.tar.gz' -o -name '*.tar.xz' -o -name '*.tgz' \) -printf '%p\n' 2>/dev/null \
   | LC_ALL=C sort | while IFS= read -r f; do echo "  $(sha256sum "$f" | cut -d' ' -f1)  $f"; done
-v8="$(cd "$src" && CODEX_REPO_ROOT="$src" python3 - "$target" <<'PY'
-import sys
-from scripts.codex_package.targets import TARGET_SPECS
-from scripts.codex_package.v8 import resolve_codex_v8_cargo_env
-env = resolve_codex_v8_cargo_env(TARGET_SPECS[sys.argv[1]])
-print(env["RUSTY_V8_ARCHIVE"]); print(env["RUSTY_V8_SRC_BINDING_PATH"])
-PY
-)"
-while IFS= read -r f; do
-  [ -f "$f" ] || { echo "rusty_v8 input missing: $f" >&2; exit 1; }
-  echo "  $(sha256sum "$f" | cut -d' ' -f1)  $f (rusty_v8)"
-done <<<"$v8"
+# the build must not have replaced the rusty_v8 files verified above
+python3 -I "$here/cocalc-verify-digests.py" rusty_v8-after \
+  "$v8_manifest" "$COCALC_V8_MANIFEST_SHA256" "$v8_archive" "$COCALC_V8_ARCHIVE_SHA256" "$v8_binding" "$COCALC_V8_BINDING_SHA256"
 
 mkdir -p "$out/files"
 for binary in codex codex-code-mode-host bwrap; do

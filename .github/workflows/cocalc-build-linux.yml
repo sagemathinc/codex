@@ -44,16 +44,20 @@ jobs:
     steps:
       - name: Select the chain
         run: |
+          # per arch: Zig tarball, rustup-init 1.29.3 (versioned URL), and the rusty_v8 150.4.0 checksum manifest,
+          # archive and binding (the manifest digest equals the source tree's third_party/v8 trusted value)
+          x64_pins="x86_64 473ec26806133cf4d1918caf1a410f8403a13d979726a9045b421b685031a982 b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 9bd5beb3a7bfa4f95bc887476ec3e4d564254c1815efe63296740e09bcc8665b d06e08bcbf45a90cfeac8a4d322c7288775cb5e3609ca703ea312b155174e46a 7727826ae479bdb645e807239fb12d1f8e2e23de7a6cf16f5ee592690d1d8506"
+          arm64_pins="aarch64 ab64e3ea277f6fc5f3d723dcd95d9ce1ab282c8ed0f431b4de880d30df891e4f 9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282 9c40a51e4d5fcedaec527757b8660115b2a10ca3e2ddacadc3075924ad005b66 d258efd9c17b67077013f110302ff148fd11428cc4804fcb5c9ad05e3e634cb4 7727826ae479bdb645e807239fb12d1f8e2e23de7a6cf16f5ee592690d1d8506"
           case "$CHAIN" in
-            x64-original) t=x86_64-unknown-linux-musl; m=original; c=6e7e45e38f89cb2bd5cb4c98aa81afc94ce75dc4; z=x86_64
-                          zs=473ec26806133cf4d1918caf1a410f8403a13d979726a9045b421b685031a982; gate=x64 ;;
-            x64-repro)    t=x86_64-unknown-linux-musl; m=repro; c=e74943b046a77b03ddc855c771ef9a8c6cb209c0; z=x86_64
-                          zs=473ec26806133cf4d1918caf1a410f8403a13d979726a9045b421b685031a982; gate= ;;
-            arm64-repro)  t=aarch64-unknown-linux-musl; m=repro; c=e74943b046a77b03ddc855c771ef9a8c6cb209c0; z=aarch64
-                          zs=ab64e3ea277f6fc5f3d723dcd95d9ce1ab282c8ed0f431b4de880d30df891e4f; gate= ;;
+            x64-original) t=x86_64-unknown-linux-musl; m=original; c=6e7e45e38f89cb2bd5cb4c98aa81afc94ce75dc4; pins="$x64_pins"; gate=x64 ;;
+            x64-repro)    t=x86_64-unknown-linux-musl; m=repro; c=e74943b046a77b03ddc855c771ef9a8c6cb209c0; pins="$x64_pins"; gate= ;;
+            arm64-repro)  t=aarch64-unknown-linux-musl; m=repro; c=e74943b046a77b03ddc855c771ef9a8c6cb209c0; pins="$arm64_pins"; gate= ;;
             *) echo "unknown chain" >&2; exit 1 ;;
           esac
-          { echo "TARGET=$t"; echo "MODE=$m"; echo "SOURCE_COMMIT=$c"; echo "ZIG_ARCH=$z"; echo "ZIG_SHA256=$zs"; echo "GATE_ARCH=$gate"; } >> "$GITHUB_ENV"
+          read -r z zs ri v8m v8a v8b <<<"$pins"
+          [ "$z" = "$(uname -m)" ] || { echo "chain $CHAIN needs a $z runner, this is $(uname -m)" >&2; exit 1; }
+          { echo "TARGET=$t"; echo "MODE=$m"; echo "SOURCE_COMMIT=$c"; echo "ZIG_ARCH=$z"; echo "ZIG_SHA256=$zs"; echo "GATE_ARCH=$gate"
+            echo "RUSTUP_INIT_SHA256=$ri"; echo "COCALC_V8_MANIFEST_SHA256=$v8m"; echo "COCALC_V8_ARCHIVE_SHA256=$v8a"; echo "COCALC_V8_BINDING_SHA256=$v8b"; } >> "$GITHUB_ENV"
           echo "chain $CHAIN: target $t mode $m source $c gate ${gate:-none}"
           echo "workflow commit: $GITHUB_SHA"
           echo "runner: ${ImageOS:-?} ${ImageVersion:-?} $(uname -m)"
@@ -103,9 +107,9 @@ jobs:
           grep '^\[GNUPG:\] VALIDSIG ' <<<"$status" | awk -v fp="$RUST_KEY_FINGERPRINT" '$NF == fp { ok = 1 } END { exit !ok }'
           echo "channel manifest: signature valid (primary $RUST_KEY_FINGERPRINT), sha256 $(sha256sum "$RUNNER_TEMP/channel.toml" | cut -d' ' -f1)"
           host="$(uname -m)-unknown-linux-gnu"
-          ri="https://static.rust-lang.org/rustup/dist/$host/rustup-init"
-          curl -fsSL "$ri" -o "$RUNNER_TEMP/rustup-init"; curl -fsSL "$ri.sha256" -o "$RUNNER_TEMP/rustup-init.sha256"
-          echo "$(cut -d' ' -f1 "$RUNNER_TEMP/rustup-init.sha256")  $RUNNER_TEMP/rustup-init" | sha256sum -c -
+          # rustup 1.29.3 at its versioned URL; the digest is pinned here (per arch), not read from the server
+          curl -fsSL "https://static.rust-lang.org/rustup/archive/1.29.3/$host/rustup-init" -o "$RUNNER_TEMP/rustup-init"
+          python3 -I ci/.github/scripts/cocalc-verify-digests.py rustup-init "$RUNNER_TEMP/rustup-init" "$RUSTUP_INIT_SHA256"
           chmod +x "$RUNNER_TEMP/rustup-init"
           "$RUNNER_TEMP/rustup-init" -y --no-modify-path --profile minimal --default-toolchain "$RUST_TOOLCHAIN" --target "$TARGET"
           echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"

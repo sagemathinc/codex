@@ -63,13 +63,13 @@ git -C "$src" update-ref -d "$ref"
 git -C "$src" merge-base --is-ancestor "$expected_upstream" "$head" || fail "upstream $expected_upstream is not an ancestor of $head"
 echo "CoCalc commits on top of upstream:"
 git -C "$src" log --format='  %H %s' "$expected_upstream..$head"
-echo "CoCalc diff: sha256 $(git -C "$src" diff "$expected_upstream" "$head" | sha256sum | cut -d' ' -f1)"
+echo "CoCalc diff: sha256 $(git -C "$src" diff --no-renames "$expected_upstream" "$head" | sha256sum | cut -d' ' -f1)"
 while IFS= read -r path; do
   ok=0
   for allowed in "${allowed_paths[@]}"; do [ "$path" = "$allowed" ] && ok=1; done
   [ "$ok" = 1 ] || fail "the CoCalc commits change a path outside the allowlist: $path"
   echo "  changed: $path"
-done < <(git -C "$src" diff --name-only "$expected_upstream" "$head")
+done < <(git -C "$src" diff --no-renames --name-only "$expected_upstream" "$head")   # a rename lists both paths
 
 lock=codex-rs/Cargo.lock
 echo "Cargo.lock sha256 at upstream: $(git -C "$src" show "$expected_upstream:$lock" | sha256sum | cut -d' ' -f1)"

@@ -84,6 +84,18 @@ expect fail "pins: the build has an unpinned file (gate)"         -- python3 -I 
 expect fail "pins: the gate for the other arch"                   -- python3 -I "$P" "$t/m-good.json" "$t/install.ts" "$t/s-good" --require-built-match arm64
 expect ok   "pins: a difference is informational without the gate" -- python3 -I "$P" "$t/m-good.json" "$t/install.ts" "$t/s-diff"
 
+# ---------- cocalc-verify-digests.py (rustup-init and the rusty_v8 inputs, before use) ----------
+D="$here/cocalc-verify-digests.py"
+printf 'archive bytes' > "$t/v8.a.gz"; printf 'binding bytes' > "$t/v8.rs"
+da="$(sha256sum "$t/v8.a.gz" | cut -d' ' -f1)"; db="$(sha256sum "$t/v8.rs" | cut -d' ' -f1)"
+expect ok   "digests: pinned files match"                -- python3 -I "$D" v8 "$t/v8.a.gz" "$da" "$t/v8.rs" "$db"
+printf 'substituted archive' > "$t/v8-sub.a.gz"
+expect fail "digests: a substituted archive"             -- python3 -I "$D" v8 "$t/v8-sub.a.gz" "$da" "$t/v8.rs" "$db"
+expect fail "digests: a missing file"                    -- python3 -I "$D" v8 "$t/nope.a.gz" "$da"
+ln -s "$t/v8.a.gz" "$t/v8-link.a.gz"
+expect fail "digests: a symlink, even to the right bytes" -- python3 -I "$D" v8 "$t/v8-link.a.gz" "$da"
+expect fail "digests: a malformed pinned digest"         -- python3 -I "$D" rustup-init "$t/v8.rs" "${db^^}"
+
 # ---------- cocalc-lock-diff.py ----------
 lock() {  # $1 workspace version, $2 dep version, $3 dep checksum, $4 extra package (0/1)
   cat <<EOF
@@ -129,10 +141,11 @@ mkrepo() {  # $1 name, $2 mutation: good|badpath|lockdep
     good) lock 0.159.2 1.0.0 "$(h 1)" 0 > "$r/codex-rs/Cargo.lock" ;;
     badpath) lock 0.159.2 1.0.0 "$(h 1)" 0 > "$r/codex-rs/Cargo.lock"; echo y > "$r/README" ;;
     lockdep) lock 0.159.2 1.0.1 "$(h 1)" 0 > "$r/codex-rs/Cargo.lock" ;;
+    rename) lock 0.159.2 1.0.0 "$(h 1)" 0 > "$r/codex-rs/Cargo.lock"; git -C "$r" mv README codex-rs/http-client/src/default_client.rs ;;
   esac
   g "$r" add -A; g "$r" commit -q -m cocalc
 }
-mkrepo good good; mkrepo badpath badpath; mkrepo lockdep lockdep
+mkrepo good good; mkrepo badpath badpath; mkrepo lockdep lockdep; mkrepo rename rename
 export COCALC_PROVENANCE_SELFTEST=1 SELFTEST_UPSTREAM_REPO="$up" SELFTEST_UPSTREAM_COMMIT="$upc"
 export SELFTEST_RUST_TREE="$(git -C "$t/good" rev-parse HEAD:codex-rs)"
 V="$here/cocalc-provenance.sh"
@@ -140,6 +153,7 @@ expect ok   "provenance: good fixture"                          -- bash "$V" "$t
 expect fail "provenance: HEAD is not the expected commit"       -- bash "$V" "$t/good" "$upc"
 expect fail "provenance: a change outside the allowlist"        -- bash "$V" "$t/badpath" "$(git -C "$t/badpath" rev-parse HEAD)"
 expect fail "provenance: Cargo.lock changes a registry crate"   -- bash "$V" "$t/lockdep" "$(git -C "$t/lockdep" rev-parse HEAD)"
+expect fail "provenance: a non-allowlisted file renamed onto an allowlisted path" -- bash "$V" "$t/rename" "$(git -C "$t/rename" rev-parse HEAD)"
 touch "$t/good/untracked-file"
 expect fail "provenance: an untracked file in the tree"         -- bash "$V" "$t/good" "$(git -C "$t/good" rev-parse HEAD)"
 rm -f "$t/good/untracked-file"
